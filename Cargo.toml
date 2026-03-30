@@ -1,0 +1,24 @@
+[package]
+name = "teensy4-psram"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Safe zero-initialized PSRAM statics for the Teensy 4.1"
+repository = "https://github.com/tacertain/teensy4-psram"
+categories = ["embedded", "hardware-support", "no-std"]
+keywords = ["arm", "cortex-m", "teensy4", "psram"]
+
+[dependencies.imxrt-ral]
+version = "0.6"
+features = ["imxrt1062"]
+
+[features]
+size-8mb = []
+size-16mb = []
+
+# Don't optimize build dependencies.
+[profile.release.build-override]
+opt-level = 0
+
+[profile.release]
+debug = 2
