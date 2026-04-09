@@ -12,9 +12,23 @@ keywords = ["arm", "cortex-m", "teensy4", "psram"]
 version = "0.6"
 features = ["imxrt1062"]
 
+[dev-dependencies.teensy4-bsp]
+path = "../teensy4-rs"
+features = ["rt"]
+
+[dev-dependencies.teensy4-panic]
+version = "0.2"
+
+[dev-dependencies.cortex-m]
+version = "0.7"
+
 [features]
 size-8mb = []
 size-16mb = []
+
+[[example]]
+name = "blocking_psram"
+required-features = ["size-8mb"]
 
 # Don't optimize build dependencies.
 [profile.release.build-override]
@@ -22,3 +36,15 @@ opt-level = 0
 
 [profile.release]
 debug = 2
+
+[patch.crates-io.imxrt-hal]
+path = "../imxrt-hal"
+
+[patch.crates-io.imxrt-log]
+path = "../imxrt-hal/logging"
+
+[patch.crates-io.imxrt-ral]
+git = "https://github.com/imxrt-rs/imxrt-ral"
+
+[patch.crates-io.imxrt-iomuxc]
+git = "https://github.com/imxrt-rs/imxrt-iomuxc"
