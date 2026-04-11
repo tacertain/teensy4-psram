@@ -1,6 +1,6 @@
 #![no_std]
 #![deny(missing_docs)]
-//! Safe zero-initialized PSRAM statics for the Teensy 4.1.
+//! Safe PSRAM statics for the Teensy 4.1.
 //!
 //! # Getting Started
 //!
@@ -22,16 +22,25 @@
 //!
 //! # Usage
 //!
-//! Declare PSRAM-backed statics with [`psram_bss!`], initialize the hardware
-//! with [`initialize_psram`], then call `.take(token)` to get a one-shot
-//! `&'static mut T` reference. The memory is guaranteed zeroed before the
-//! token is issued.
+//! Two macros declare PSRAM-backed statics:
+//!
+//! - [`psram_bss!`] — zero-initialized, no flash cost. Use for buffers.
+//! - [`psram_data!`] — initialized from an expression, stored in flash.
+//!   Use for lookup tables or data that must start with specific contents.
+//!
+//! Initialize the hardware with [`initialize_psram`], then call
+//! [`.take(token)`](PsramCell::take) for exclusive mutable access or
+//! [`.get(token)`](PsramCell::get) for shared immutable access.
 //!
 //! ```no_run
-//! use teensy4_psram::{psram_bss, initialize_psram};
+//! use teensy4_psram::{psram_bss, psram_data, initialize_psram};
 //!
 //! psram_bss! {
 //!     static BUFFER: [u8; 1024];
+//! }
+//!
+//! psram_data! {
+//!     static TABLE: [u16; 4] = [10, 20, 30, 40];
 //! }
 //!
 //! # fn example(flexspi2: imxrt_ral::flexspi::FLEXSPI2) {
@@ -40,16 +49,25 @@
 //!
 //! let buf: &'static mut [u8; 1024] = BUFFER.take(token).unwrap();
 //! buf[0] = 42;
+//!
+//! let table: &'static [u16; 4] = TABLE.get(token).unwrap();
+//! assert_eq!(table[2], 30);
 //! # }
 //! ```
 //!
 //! # Zero-validity
 //!
-//! All types used with [`psram_bss!`] must be valid when every byte is `0x00`.
-//! This is true for primitive integer and float types, arrays of such types,
-//! and `#[repr(C)]` structs whose fields are all zero-valid. Types like
-//! `NonZeroU32`, `&T`, or `fn()` pointers are **not** zero-valid and must
-//! not be used.
+//! All types used with [`psram_bss!`] must implement [`Zeroable`] — i.e.
+//! they must be valid when every byte is `0x00`. The macro enforces this
+//! at compile time. This is true for primitive integer and float types,
+//! arrays of such types, and `#[repr(C)]` structs whose fields are all
+//! zero-valid. For custom types, `unsafe impl Zeroable for MyType {}`.
+//!
+//! Types like `NonZeroU32`, `&T`, or `fn()` pointers are **not**
+//! zero-valid and will fail to compile in `psram_bss!`.
+//!
+//! [`psram_data!`] has no such restriction — the initializer expression
+//! is a real Rust value, so the compiler enforces validity directly.
 //!
 //! # DMA and cache coherency
 //!
@@ -61,7 +79,7 @@
 //! - Flush (clean) cache lines before DMA reads them.
 
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 use imxrt_ral as ral;
 
 #[cfg(not(any(feature = "size-8mb", feature = "size-16mb")))]
@@ -78,18 +96,54 @@ compile_error!(
 );
 
 // ---------------------------------------------------------------------------
+//  Zeroable
+// ---------------------------------------------------------------------------
+
+/// Marker trait for types that are valid when every byte is `0x00`.
+///
+/// # Safety
+///
+/// Implementing this trait asserts that an all-zero byte pattern is a valid
+/// value of `Self`. This is true for primitive integer and float types,
+/// `bool`, arrays of `Zeroable` types, and `#[repr(C)]` structs whose
+/// fields are all zero-valid.
+///
+/// Types like `NonZeroU32`, `&T`, `fn()`, and `Option<NonZeroU32>` are
+/// **not** zero-valid and must not implement this trait.
+pub unsafe trait Zeroable {}
+
+unsafe impl Zeroable for u8 {}
+unsafe impl Zeroable for u16 {}
+unsafe impl Zeroable for u32 {}
+unsafe impl Zeroable for u64 {}
+unsafe impl Zeroable for u128 {}
+unsafe impl Zeroable for usize {}
+unsafe impl Zeroable for i8 {}
+unsafe impl Zeroable for i16 {}
+unsafe impl Zeroable for i32 {}
+unsafe impl Zeroable for i64 {}
+unsafe impl Zeroable for i128 {}
+unsafe impl Zeroable for isize {}
+unsafe impl Zeroable for f32 {}
+unsafe impl Zeroable for f64 {}
+unsafe impl Zeroable for bool {}
+unsafe impl Zeroable for () {}
+unsafe impl<T: Zeroable, const N: usize> Zeroable for [T; N] {}
+unsafe impl<T> Zeroable for MaybeUninit<T> {}
+
+// ---------------------------------------------------------------------------
 //  PsramToken
 // ---------------------------------------------------------------------------
 
 /// Zero-sized proof that PSRAM has been initialized.
 ///
 /// Returned by [`initialize_psram`] on success. Pass to
-/// [`PsramCell::take`] to obtain references to PSRAM-backed statics
-/// declared with [`psram_bss!`].
+/// [`PsramCell::take`] or [`PsramCell::get`] to obtain references to
+/// PSRAM-backed statics declared with [`psram_bss!`] or [`psram_data!`].
 ///
 /// `Copy` so the same token can be passed to multiple independent statics.
-/// One-shot safety is enforced per-static via [`AtomicBool`], not by the
-/// token.
+/// Access safety is enforced per-static via an [`AtomicU8`] flag, not by
+/// the token.
 #[derive(Clone, Copy, Debug)]
 pub struct PsramToken(());
 
@@ -136,15 +190,17 @@ pub struct PsramConfig {
 pub enum PsramError {
     /// No PSRAM chip was detected on FlexSPI2.
     NotDetected,
-    /// The `.psram.bss` section is larger than the detected PSRAM capacity.
+    /// The PSRAM sections exceed the detected PSRAM capacity.
     ///
-    /// This means the declared [`psram_bss!`] statics exceed the amount of
-    /// PSRAM actually present on the board. If the [`size-8mb` or
-    /// `size-16mb` feature](crate) was set correctly for the hardware, this
-    /// should have been caught at link time.
+    /// The combined `.psram.data` and `.psram.bss` sections exceed the
+    /// amount of PSRAM actually present on the board. If the [`size-8mb`
+    /// or `size-16mb` feature](crate) was set correctly for the hardware,
+    /// this should have been caught at link time.
     SectionOverflow {
         /// Size of the `.psram.bss` section in bytes.
-        section_size: usize,
+        bss_size: usize,
+        /// Size of the `.psram.data` section in bytes.
+        data_size: usize,
         /// Detected PSRAM capacity in bytes.
         detected_size: usize,
     },
@@ -154,16 +210,17 @@ pub enum PsramError {
 //  PsramRegion<T>
 // ---------------------------------------------------------------------------
 
-/// Zero-initialized storage placed in the `.psram.bss` linker section.
+/// Storage for a PSRAM-backed static variable.
 ///
 /// This type is not intended for direct use. It is created by the
-/// [`psram_bss!`] macro and accessed exclusively through [`PsramCell`].
+/// [`psram_bss!`] and [`psram_data!`] macros and accessed exclusively
+/// through [`PsramCell`].
 #[repr(transparent)]
 #[doc(hidden)]
 pub struct PsramRegion<T>(MaybeUninit<T>);
 
 // SAFETY: PsramRegion is only accessed through PsramCell, which enforces
-// one-shot exclusive access via AtomicBool before yielding any reference.
+// exclusive or shared access via AtomicU8 before yielding any reference.
 unsafe impl<T: Send> Sync for PsramRegion<T> {}
 
 impl<T> PsramRegion<T> {
@@ -175,27 +232,45 @@ impl<T> PsramRegion<T> {
     pub const fn __zeroed() -> Self {
         Self(MaybeUninit::zeroed())
     }
+
+    /// Creates a `PsramRegion` initialized with the given value.
+    ///
+    /// When placed in `.psram.data`, the linker stores the value's bytes
+    /// in flash (LMA) and [`initialize_psram`] copies them to PSRAM (VMA).
+    #[doc(hidden)]
+    pub const fn __new(val: T) -> Self {
+        Self(MaybeUninit::new(val))
+    }
 }
 
 // ---------------------------------------------------------------------------
 //  PsramCell<T>
 // ---------------------------------------------------------------------------
 
-/// Handle to a zero-initialized PSRAM-backed static variable.
+/// Handle to a PSRAM-backed static variable.
 ///
-/// Created by the [`psram_bss!`] macro. This handle lives in normal DTCM
-/// RAM and holds a pointer to the actual data in PSRAM plus a one-shot flag.
+/// Created by the [`psram_bss!`] or [`psram_data!`] macros. This handle
+/// lives in normal DTCM RAM and holds a pointer to the actual data in
+/// PSRAM plus a tri-state flag that enforces Rust's aliasing rules.
 ///
-/// Call [`.take(token)`](Self::take) to obtain a `&'static mut T` reference.
-/// The first call returns `Some`; all subsequent calls return `None`.
+/// Two access modes are available:
+///
+/// - [`.take(token)`](Self::take) returns a one-shot `&'static mut T`
+///   (exclusive, mutable).
+/// - [`.get(token)`](Self::get) returns an idempotent `&'static T`
+///   (shared, immutable).
+///
+/// The two modes are mutually exclusive per cell: once a cell has been
+/// taken, it cannot be gotten, and vice versa.
 pub struct PsramCell<T> {
     data: *const PsramRegion<T>,
-    taken: AtomicBool,
+    // Tri-state: 0 = Untouched, 1 = TakenMut, 2 = TakenShared
+    state: AtomicU8,
 }
 
 // SAFETY: PsramCell is Sync because:
-// - `taken` is AtomicBool (inherently Sync).
-// - `data` points to a static in .psram.bss; take() ensures no aliasing.
+// - `state` is AtomicU8 (inherently Sync).
+// - `data` points to a static in PSRAM; take()/get() enforce no aliasing.
 // - T: Send is required so the data may be shared across execution contexts.
 unsafe impl<T: Send> Sync for PsramCell<T> {}
 unsafe impl<T: Send> Send for PsramCell<T> {}
@@ -205,49 +280,68 @@ impl<T> PsramCell<T> {
     ///
     /// # Safety
     ///
-    /// `data` must point to a static in the `.psram.bss` section that will
-    /// be zero-filled by [`initialize_psram`] before any [`PsramToken`]
-    /// is created. This invariant is upheld by the [`psram_bss!`] macro.
+    /// `data` must point to a static in `.psram.bss` or `.psram.data`
+    /// that will be initialized by [`initialize_psram`] before any
+    /// [`PsramToken`] is created. This invariant is upheld by the
+    /// [`psram_bss!`] and [`psram_data!`] macros.
     #[doc(hidden)]
     pub const unsafe fn __new(data: *const PsramRegion<T>) -> Self {
         Self {
             data,
-            taken: AtomicBool::new(false),
+            state: AtomicU8::new(0),
         }
     }
 
     /// Takes a one-shot `&'static mut T` reference to the PSRAM-backed value.
     ///
-    /// Returns `Some` on the first call, `None` on all subsequent calls.
+    /// Returns `Some` on the first call if no prior [`.get()`](Self::get)
+    /// has been called on this cell. Returns `None` if the cell was already
+    /// taken or shared.
     ///
-    /// The [`PsramToken`] proves that [`initialize_psram`] has completed and
-    /// the `.psram.bss` section has been zero-filled, so the memory is
-    /// initialized before this reference is issued.
-    ///
-    /// # Zero-validity
-    ///
-    /// The caller must ensure `T` is valid when all bytes are `0x00`. This
-    /// is true for primitive integer and float types, arrays of such types,
-    /// and `#[repr(C)]` structs whose fields are all zero-valid. Refer to
-    /// the [crate-level documentation](crate#zero-validity) for details.
+    /// The [`PsramToken`] proves that [`initialize_psram`] has completed
+    /// and the PSRAM sections have been initialized, so the memory is
+    /// valid before this reference is issued.
     pub fn take(&self, _token: PsramToken) -> Option<&'static mut T> {
-        if self
-            .taken
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            // SAFETY:
-            // - PsramToken guarantees initialize_psram completed, so .psram.bss
-            //   has been zero-filled and the memory is initialized.
-            // - compare_exchange succeeded: this is the first and only call,
-            //   so no aliasing is possible.
-            // - 'static is sound: the underlying storage is a true static in
-            //   .psram.bss.
-            // - PsramRegion<T> is repr(transparent) over MaybeUninit<T>, which
-            //   has the same layout as T.
-            Some(unsafe { &mut *(self.data as *mut T) })
-        } else {
-            None
+        self.state
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        // SAFETY:
+        // - PsramToken guarantees initialize_psram completed, so .psram.bss
+        //   has been zero-filled and .psram.data has been copied from flash.
+        // - CAS 0->1 succeeded: no prior take or get, so no aliasing.
+        // - 'static is sound: the underlying storage is a true static.
+        // - PsramRegion<T> is repr(transparent) over MaybeUninit<T>.
+        Some(unsafe { &mut *(self.data as *mut T) })
+    }
+
+    /// Gets a shared `&'static T` reference to the PSRAM-backed value.
+    ///
+    /// Returns `Some` if the cell has not been previously taken via
+    /// [`.take()`](Self::take). This method is idempotent: calling it
+    /// multiple times returns the same reference.
+    ///
+    /// Returns `None` if the cell was already taken mutably.
+    ///
+    /// The [`PsramToken`] proves that [`initialize_psram`] has completed
+    /// and the PSRAM sections have been initialized, so the memory is
+    /// valid before this reference is issued.
+    pub fn get(&self, _token: PsramToken) -> Option<&'static T> {
+        match self.state.compare_exchange(
+            0,
+            2,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // SAFETY: CAS 0->2 succeeded; no take can succeed after
+                // this. Storage is initialized (PsramToken proves it).
+                Some(unsafe { &*(self.data as *const T) })
+            }
+            Err(2) => {
+                // Already shared by a previous get(); idempotent.
+                Some(unsafe { &*(self.data as *const T) })
+            }
+            Err(_) => None, // State is 1 (TakenMut); cannot share.
         }
     }
 }
@@ -290,18 +384,18 @@ impl<T> PsramCell<T> {
 ///     pub static SHARED_BUF: [u8; 1024];
 /// }
 ///
-/// # fn example(flexspi2: imxrt_ral::flexspi::FLEXSPI2, iomuxc: &mut imxrt_ral::iomuxc::IOMUXC) {
-/// let token = initialize_psram(flexspi2, iomuxc, Default::default()).unwrap();
+/// # fn example(flexspi2: imxrt_ral::flexspi::FLEXSPI2) {
+/// let token = initialize_psram(flexspi2, Default::default()).unwrap();
 ///
 /// let audio: &'static mut [i16; 4096] = AUDIO_BUF.take(token).unwrap();
-/// let shared: &'static mut [u8; 1024] = SHARED_BUF.take(token).unwrap();
+/// let shared: &'static [u8; 1024] = SHARED_BUF.get(token).unwrap();
 /// # }
 /// ```
 ///
 /// # Zero-validity
 ///
-/// `T` must be valid when all bytes are `0x00`. See the
-/// [crate-level documentation](crate#zero-validity).
+/// `T` must implement [`Zeroable`]. The macro enforces this at compile
+/// time. See the [crate-level documentation](crate#zero-validity).
 ///
 /// # Raw memory use
 ///
@@ -324,6 +418,12 @@ macro_rules! psram_bss {
         $(
             $(#[$attr])*
             $vis static $name: $crate::PsramCell<$ty> = {
+                // Compile-time check: T must be valid when all bytes are zero.
+                const _: () = {
+                    fn _assert_zeroable<T: $crate::Zeroable>() {}
+                    fn _check() { _assert_zeroable::<$ty>() }
+                };
+
                 // Inner static placed in .psram.bss (PSRAM VMA).
                 // The nested-static trick gives this its own fixed address
                 // without polluting the outer scope with the name PSRAM_REGION.
@@ -347,30 +447,113 @@ macro_rules! psram_bss {
 }
 
 // ---------------------------------------------------------------------------
+//  psram_data! macro
+// ---------------------------------------------------------------------------
+
+/// Declare initialized static variables backed by PSRAM.
+///
+/// Each static declared in this macro has its storage placed in the
+/// `.psram.data` linker section (VMA in PSRAM, LMA in flash). The
+/// initializer expression is stored in flash and copied to PSRAM by
+/// [`initialize_psram`] at startup. A [`PsramCell`] handle lives in
+/// normal DTCM RAM.
+///
+/// Unlike [`psram_bss!`], this macro **does** consume flash space
+/// proportional to `size_of::<T>()` for each static. Use `psram_bss!`
+/// for buffers that start zeroed to avoid flash cost.
+///
+/// Call [`initialize_psram`] before accessing any static declared here.
+/// Then call [`.take(token)`](PsramCell::take) for exclusive mutable
+/// access, or [`.get(token)`](PsramCell::get) for shared immutable
+/// access.
+///
+/// # Syntax
+///
+/// ```text
+/// psram_data! {
+///     [attributes] [visibility] static NAME: TYPE = EXPR;
+///     ...
+/// }
+/// ```
+///
+/// The initializer expression must be const-evaluable (it appears in a
+/// `static` initializer).
+///
+/// # Example
+///
+/// ```no_run
+/// use teensy4_psram::{psram_data, initialize_psram};
+///
+/// const fn make_table() -> [u16; 256] {
+///     let mut t = [0u16; 256];
+///     let mut i = 0;
+///     while i < 256 {
+///         t[i] = (i * i) as u16;
+///         i += 1;
+///     }
+///     t
+/// }
+///
+/// psram_data! {
+///     static SQUARES: [u16; 256] = make_table();
+/// }
+///
+/// # fn example(flexspi2: imxrt_ral::flexspi::FLEXSPI2) {
+/// let token = initialize_psram(flexspi2, Default::default()).unwrap();
+/// let table: &'static [u16; 256] = SQUARES.get(token).unwrap();
+/// assert_eq!(table[10], 100);
+/// # }
+/// ```
+#[macro_export]
+macro_rules! psram_data {
+    ($($(#[$attr:meta])* $vis:vis static $name:ident : $ty:ty = $init:expr;)*) => {
+        $(
+            $(#[$attr])*
+            $vis static $name: $crate::PsramCell<$ty> = {
+                #[link_section = ".psram.data"]
+                static PSRAM_REGION: $crate::PsramRegion<$ty> =
+                    $crate::PsramRegion::__new($init);
+
+                // SAFETY: PSRAM_REGION is in .psram.data and will be
+                // copied from flash to PSRAM by initialize_psram before
+                // any PsramToken can be created.
+                unsafe {
+                    $crate::PsramCell::__new(
+                        &PSRAM_REGION as *const $crate::PsramRegion<$ty>,
+                    )
+                }
+            };
+        )*
+    };
+}
+
+// ---------------------------------------------------------------------------
 //  initialize_psram and hardware support
 // ---------------------------------------------------------------------------
 
-/// Initialize PSRAM and zero-fill the `.psram.bss` section.
+/// Initialize PSRAM and prepare all PSRAM-backed sections.
 ///
 /// Configures FlexSPI2 hardware and pad muxing for the on-board PSRAM
 /// chip (APS6404L-3SQR or compatible), detects installed capacity, applies
-/// `config`, then zero-fills the `.psram.bss` section so all statics
-/// declared with [`psram_bss!`] are ready to use.
+/// `config`, then:
+///
+/// - Copies `.psram.data` from flash (LMA) to PSRAM (VMA).
+/// - Zero-fills `.psram.bss`.
 ///
 /// On success, returns a [`PsramToken`] that proves initialization is
-/// complete. Pass it to [`PsramCell::take`] to obtain `&'static mut T`
-/// references.
+/// complete. Pass it to [`PsramCell::take`] or [`PsramCell::get`] to
+/// obtain references to statics declared with [`psram_bss!`] or
+/// [`psram_data!`].
 ///
 /// Consumes `flexspi2` to prevent further direct access to the peripheral.
-/// Borrows `iomuxc` exclusively to configure pad mux and daisy-chain
-/// select registers; the borrow is released on return.
 ///
 /// # Errors
 ///
 /// - [`PsramError::NotDetected`] — no PSRAM chip responded on FlexSPI2.
-/// - [`PsramError::SectionOverflow`] — the `.psram.bss` section is larger
-///   than the detected PSRAM capacity. With the correct `size-8mb` or
-///   `size-16mb` feature this should have been a link-time error.
+/// - [`PsramError::SectionOverflow`] — the combined `.psram.data` and
+///   `.psram.bss` sections exceed the detected PSRAM capacity. With the
+///   correct `size-8mb` or `size-16mb` feature this should have been
+///   caught at link time.
 ///
 /// # Prerequisite
 ///
@@ -397,37 +580,65 @@ pub fn initialize_psram(
     // Linker symbols from psram.x (generated by build.rs).
     //
     // Assumption: psram.x INSERT AFTER .uninit requires that t4link.x
-    // (from imxrt-rt) defines a .uninit section. If imxrt-rt renames or
-    // removes it, the linker will error at build time.
+    // (from imxrt-rt) defines a .uninit section and a FLASH memory
+    // region. If imxrt-rt renames or removes either, the linker will
+    // error at build time.
     extern "C" {
         static __spsram_bss: u8;
         static __epsram_bss: u8;
+        static __spsram_data: u8;
+        static __epsram_data: u8;
+        static __sipsram_data: u8;
     }
 
-    // SAFETY: these symbols are defined by psram.x and bound the .psram.bss
-    // section in the PSRAM memory region (0x7000_0000+).
+    // SAFETY: these symbols are defined by psram.x and bound the
+    // .psram.bss and .psram.data sections in the PSRAM memory region.
     let (bss_start, bss_end) = unsafe {
         (
             &__spsram_bss as *const u8 as *mut u8,
             &__epsram_bss as *const u8,
         )
     };
-    let section_size = bss_end as usize - bss_start as usize;
+    let (data_vma_start, data_vma_end, data_lma_start) = unsafe {
+        (
+            &__spsram_data as *const u8 as *mut u8,
+            &__epsram_data as *const u8,
+            &__sipsram_data as *const u8,
+        )
+    };
+    let bss_size = bss_end as usize - bss_start as usize;
+    let data_size = data_vma_end as usize - data_vma_start as usize;
 
-    if section_size > detected_bytes {
+    if bss_size + data_size > detected_bytes {
         return Err(PsramError::SectionOverflow {
-            section_size,
+            bss_size,
+            data_size,
             detected_size: detected_bytes,
         });
+    }
+
+    // Copy .psram.data from flash LMA to PSRAM VMA.
+    if data_size > 0 {
+        // SAFETY: data_lma_start..+data_size is the flash LMA of
+        // .psram.data. data_vma_start..+data_size is the PSRAM VMA.
+        // The regions do not overlap (flash is 0x6000_0000, PSRAM is
+        // 0x7000_0000). PSRAM is accessible after FlexSPI2 init above.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                data_lma_start,
+                data_vma_start,
+                data_size,
+            );
+        }
     }
 
     // Zero-fill .psram.bss. This is the equivalent of the C runtime's BSS
     // initialization, performed here because PSRAM is not available until
     // FlexSPI2 is configured above.
-    if section_size > 0 {
+    if bss_size > 0 {
         // SAFETY: bss_start..bss_end is the .psram.bss section in PSRAM,
         // which is now accessible and exclusively owned by this function.
-        unsafe { core::ptr::write_bytes(bss_start, 0u8, section_size) };
+        unsafe { core::ptr::write_bytes(bss_start, 0u8, bss_size) };
     }
 
     // SAFETY: we own flexspi2 and hardware init completed successfully.

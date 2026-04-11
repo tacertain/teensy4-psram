@@ -16,10 +16,11 @@ fn main() {
  * Linker script for PSRAM support on the Teensy 4.1.
  *
  * Assumptions:
- *   - t4link.x (from imxrt-rt) defines a .uninit output section.
- *     INSERT AFTER .uninit below requires this.
+ *   - t4link.x (from imxrt-rt) defines a .uninit output section and
+ *     a FLASH memory region. INSERT AFTER .uninit below requires this.
  *   - PSRAM is memory-mapped at 0x70000000 after FlexSPI2 init.
- *   - The linker is GNU ld; (NOLOAD) and INSERT AFTER are standard there.
+ *   - The linker is GNU ld; (NOLOAD), INSERT AFTER, and AT > are
+ *     standard there.
  */
 
 MEMORY {{
@@ -27,12 +28,21 @@ MEMORY {{
 }}
 
 SECTIONS {{
-    .psram.bss (NOLOAD) : {{
+    .psram.data : ALIGN(4) {{
+        __spsram_data = .;
+        *(.psram.data .psram.data.*)
+        . = ALIGN(4);
+        __epsram_data = .;
+    }} > PSRAM AT > FLASH
+
+    .psram.bss (NOLOAD) : ALIGN(4) {{
         __spsram_bss = .;
         *(.psram.bss .psram.bss.*)
         __epsram_bss = .;
     }} > PSRAM
 }} INSERT AFTER .uninit
+
+__sipsram_data = LOADADDR(.psram.data);
 "#
     );
 
