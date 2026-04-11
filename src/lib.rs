@@ -1,4 +1,4 @@
-#![no_std]
+#![cfg_attr(not(test), no_std)]
 #![deny(missing_docs)]
 //! Safe PSRAM statics for the Teensy 4.1.
 //!
@@ -145,7 +145,14 @@ unsafe impl<T> Zeroable for MaybeUninit<T> {}
 /// Access safety is enforced per-static via an [`AtomicU8`] flag, not by
 /// the token.
 #[derive(Clone, Copy, Debug)]
-pub struct PsramToken(());
+pub struct PsramToken(u8);
+
+impl PsramToken {
+    /// Returns the detected PSRAM capacity in megabytes.
+    pub fn size_mb(self) -> u8 {
+        self.0
+    }
+}
 
 // ---------------------------------------------------------------------------
 //  PsramConfig
@@ -569,8 +576,8 @@ pub fn initialize_psram(
     // never vended as typed pins by teensy4-bsp. Fabricating a raw IOMUXC
     // instance here is therefore disjoint from the typed pin system.
     let mut iomuxc = unsafe { ral::iomuxc::IOMUXC::instance() };
-    // SAFETY: we own flexspi2; iomuxc covers only the dedicated PSRAM pads.
-    let size_mb = unsafe { init_psram_hw(&flexspi2, &mut iomuxc) };
+
+    let size_mb = init_psram_hw(&flexspi2, &mut iomuxc);
     if size_mb == 0 {
         return Err(PsramError::NotDetected);
     }
@@ -641,10 +648,9 @@ pub fn initialize_psram(
         unsafe { core::ptr::write_bytes(bss_start, 0u8, bss_size) };
     }
 
-    // SAFETY: we own flexspi2 and hardware init completed successfully.
-    unsafe { apply_psram_ahb_config(&flexspi2, config) };
+    apply_psram_ahb_config(&flexspi2, config);
 
-    Ok(PsramToken(()))
+    Ok(PsramToken(size_mb))
 }
 
 // --- FlexSPI LUT instruction encoding ---
@@ -667,7 +673,7 @@ const fn lut_word(instr0: u32, instr1: u32) -> u32 {
     instr0 | (instr1 << 16)
 }
 
-unsafe fn apply_psram_ahb_config(
+fn apply_psram_ahb_config(
     flexspi2: &ral::flexspi::Instance<2>,
     config: PsramConfig,
 ) {
@@ -677,7 +683,7 @@ unsafe fn apply_psram_ahb_config(
         CACHABLEEN:   config.ahb_cacheable  as u32);
 }
 
-unsafe fn flexspi2_command(
+fn flexspi2_command(
     flexspi2: &ral::flexspi::Instance<2>,
     seq_index: u32,
     addr: u32,
@@ -689,7 +695,7 @@ unsafe fn flexspi2_command(
     ral::write_reg!(ral::flexspi, flexspi2, INTR, IPCMDDONE: 1);
 }
 
-unsafe fn flexspi2_psram_id(
+fn flexspi2_psram_id(
     flexspi2: &ral::flexspi::Instance<2>,
     addr: u32,
 ) -> u32 {
@@ -703,7 +709,7 @@ unsafe fn flexspi2_psram_id(
 }
 
 /// Returns the capacity in MB of the PSRAM chip at `addr`, or 0 if none.
-unsafe fn flexspi2_psram_size(
+fn flexspi2_psram_size(
     flexspi2: &ral::flexspi::Instance<2>,
     addr: u32,
 ) -> u8 {
@@ -730,7 +736,7 @@ unsafe fn flexspi2_psram_size(
 /// Configure FlexSPI2 hardware and detect PSRAM. Returns total size in MB.
 ///
 /// Returns 0 if no PSRAM chip is detected on the first slot.
-unsafe fn init_psram_hw(
+fn init_psram_hw(
     flexspi2: &ral::flexspi::Instance<2>,
     iomuxc: &mut ral::iomuxc::IOMUXC,
 ) -> u8 {
@@ -816,17 +822,12 @@ unsafe fn init_psram_hw(
     ral::write_reg!(ral::flexspi, flexspi2, IPTXFCR, CLRIPTXF: 1);
     ral::write_reg!(ral::flexspi, flexspi2, INTEN, 0);
 
-    // FLSHCR1/2 are array registers — use named offsets from RAL field modules.
     // FLSHCR1 A1/A2: TCSH=1 cycle CS hold, TCSS=1 cycle CS setup
-    let flshcr1: u32 = (1 << ral::flexspi::FLSHCR1::TCSH::offset)
-        | (1 << ral::flexspi::FLSHCR1::TCSS::offset);
-    flexspi2.FLSHCR1[0].write(flshcr1);
-    flexspi2.FLSHCR1[1].write(flshcr1);
+    ral::write_reg!(ral::flexspi, flexspi2, FLSHCR1[0], TCSH: 1, TCSS: 1);
+    ral::write_reg!(ral::flexspi, flexspi2, FLSHCR1[1], TCSH: 1, TCSS: 1);
     // FLSHCR2 A1/A2: AWRSEQID=6 (QPI write), ARDSEQID=5 (QPI read)
-    let flshcr2: u32 = (6 << ral::flexspi::FLSHCR2::AWRSEQID::offset)
-        | (5 << ral::flexspi::FLSHCR2::ARDSEQID::offset);
-    flexspi2.FLSHCR2[0].write(flshcr2);
-    flexspi2.FLSHCR2[1].write(flshcr2);
+    ral::write_reg!(ral::flexspi, flexspi2, FLSHCR2[0], AWRSEQID: 6, ARDSEQID: 5);
+    ral::write_reg!(ral::flexspi, flexspi2, FLSHCR2[1], AWRSEQID: 6, ARDSEQID: 5);
 
     // Enable module
     ral::modify_reg!(ral::flexspi, flexspi2, MCR0, MDIS: 0);
@@ -893,4 +894,175 @@ unsafe fn init_psram_hw(
     }
 
     size1 + size2
+}
+
+// ---------------------------------------------------------------------------
+//  Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::MaybeUninit;
+    use core::num::NonZeroU32;
+
+    /// Create a PsramToken for testing.
+    fn test_token() -> PsramToken {
+        PsramToken(8)
+    }
+
+    /// Create a PsramCell backed by heap-allocated storage.
+    ///
+    /// On real hardware, PsramRegion lives in PSRAM (writable). On the
+    /// host, statics may land in read-only memory, so we heap-allocate
+    /// to ensure the memory is writable for take() tests.
+    fn test_cell<T>(val: T) -> PsramCell<T> {
+        let region = Box::leak(Box::new(PsramRegion::__new(val)));
+        unsafe { PsramCell::__new(region as *const PsramRegion<T>) }
+    }
+
+    // -- PsramCell tri-state tests --
+
+    #[test]
+    fn take_succeeds_once() {
+        let cell = test_cell(42u32);
+        let token = test_token();
+        assert!(cell.take(token).is_some());
+        assert!(cell.take(token).is_none());
+    }
+
+    #[test]
+    fn get_is_idempotent() {
+        let cell = test_cell(99u32);
+        let token = test_token();
+        let a = cell.get(token).unwrap();
+        let b = cell.get(token).unwrap();
+        assert!(core::ptr::eq(a, b));
+    }
+
+    #[test]
+    fn take_after_get_fails() {
+        let cell = test_cell(0u32);
+        let token = test_token();
+        assert!(cell.get(token).is_some());
+        assert!(cell.take(token).is_none());
+    }
+
+    #[test]
+    fn get_after_take_fails() {
+        let cell = test_cell(0u32);
+        let token = test_token();
+        assert!(cell.take(token).is_some());
+        assert!(cell.get(token).is_none());
+    }
+
+    #[test]
+    fn take_returns_correct_value() {
+        let cell = test_cell(0xDEAD_BEEFu32);
+        let token = test_token();
+        let val = cell.take(token).unwrap();
+        assert_eq!(*val, 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn get_returns_correct_value() {
+        let cell = test_cell([1u8, 2, 3, 4]);
+        let token = test_token();
+        let val = cell.get(token).unwrap();
+        assert_eq!(*val, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn take_gives_mutable_access() {
+        let cell = test_cell(0u32);
+        let token = test_token();
+        let val = cell.take(token).unwrap();
+        *val = 123;
+        assert_eq!(*val, 123);
+    }
+
+    // -- Zeroable trait tests --
+
+    /// Compile-time assertion helper: if this function compiles, T is Zeroable.
+    fn assert_zeroable<T: Zeroable>() {}
+
+    #[test]
+    fn zeroable_primitives() {
+        assert_zeroable::<u8>();
+        assert_zeroable::<u16>();
+        assert_zeroable::<u32>();
+        assert_zeroable::<u64>();
+        assert_zeroable::<u128>();
+        assert_zeroable::<usize>();
+        assert_zeroable::<i8>();
+        assert_zeroable::<i16>();
+        assert_zeroable::<i32>();
+        assert_zeroable::<i64>();
+        assert_zeroable::<i128>();
+        assert_zeroable::<isize>();
+        assert_zeroable::<f32>();
+        assert_zeroable::<f64>();
+        assert_zeroable::<bool>();
+        assert_zeroable::<()>();
+    }
+
+    #[test]
+    fn zeroable_arrays() {
+        assert_zeroable::<[u8; 0]>();
+        assert_zeroable::<[u8; 1024]>();
+        assert_zeroable::<[u32; 256]>();
+        assert_zeroable::<[i16; 4096]>();
+    }
+
+    #[test]
+    fn zeroable_maybe_uninit() {
+        assert_zeroable::<MaybeUninit<u32>>();
+        assert_zeroable::<MaybeUninit<NonZeroU32>>();
+        assert_zeroable::<[MaybeUninit<u8>; 1024]>();
+    }
+
+    // -- psram_bss! Zeroable enforcement --
+
+    /// This tests that psram_bss! compiles with a Zeroable type.
+    /// If Zeroable enforcement is broken, this would not compile.
+    #[test]
+    fn psram_bss_accepts_zeroable_types() {
+        psram_bss! {
+            static BSS_TEST_U8: [u8; 64];
+            static BSS_TEST_U32: u32;
+            static BSS_TEST_I16: [i16; 32];
+        }
+        // Just verify the statics exist and have the right type.
+        let _: &PsramCell<[u8; 64]> = &BSS_TEST_U8;
+        let _: &PsramCell<u32> = &BSS_TEST_U32;
+        let _: &PsramCell<[i16; 32]> = &BSS_TEST_I16;
+    }
+
+    // -- psram_data! tests --
+
+    #[test]
+    fn psram_data_compiles_with_initializer() {
+        psram_data! {
+            static DATA_TEST: [u8; 4] = [10, 20, 30, 40];
+        }
+        let _: &PsramCell<[u8; 4]> = &DATA_TEST;
+    }
+
+    // -- Linker-level overflow detection --
+    //
+    // The PSRAM MEMORY region in psram.x has a fixed LENGTH (e.g. 8M).
+    // If declared psram_bss!/psram_data! statics exceed that capacity,
+    // the linker emits:
+    //
+    //   error: region 'PSRAM' overflowed by N bytes
+    //
+    // This is a link-time check, not a compile-time or runtime check,
+    // so it cannot be tested with #[test]. It is verified by the linker
+    // whenever the final binary is linked. The runtime SectionOverflow
+    // check in initialize_psram is a safety net for when the feature
+    // flag declares more capacity than the hardware actually has.
+    //
+    // To manually verify: change a psram_bss! declaration to exceed
+    // the feature-selected size (e.g. [u8; 16_000_000] with size-8mb)
+    // and confirm the linker rejects it.
 }

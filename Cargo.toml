@@ -13,7 +13,7 @@ version = "0.5"
 features = ["imxrt1062"]
 
 [dev-dependencies.teensy4-bsp]
-path = "../teensy4-rs"
+version = "0.5"
 features = ["rt"]
 
 [dev-dependencies.teensy4-panic]
@@ -22,13 +22,18 @@ version = "0.2"
 [dev-dependencies.cortex-m]
 version = "0.7"
 
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+trybuild = "1"
+
 [features]
 size-8mb = []
 size-16mb = []
 
 [[example]]
 name = "blocking_psram"
-required-features = ["size-8mb"]
+
+[[example]]
+name = "detect_psram"
 
 # Don't optimize build dependencies.
 [profile.release.build-override]
@@ -36,3 +41,7 @@ opt-level = 0
 
 [profile.release]
 debug = 2
+
+[patch.crates-io.teensy4-bsp]
+git = "https://github.com/tacertain/teensy4-rs"
+branch = "PSRAM-split"

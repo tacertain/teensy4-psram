@@ -4,9 +4,8 @@
 //! PSRAM-backed buffers via [`psram_bss!`] and [`psram_data!`].
 //! Blinks the LED to indicate the result:
 //!
-//! - **LED off**: no PSRAM detected
 //! - **Single flash**: PSRAM initialized and all tests passed
-//! - **Panic**: a test failed
+//! - **Panic**: PSRAM init failed or a test failed
 
 #![no_std]
 #![no_main]
@@ -22,6 +21,14 @@ const LONG_PAUSE_MS: u32 = 1000;
 
 psram_bss! {
     static BUFFER: [u8; 1024];
+}
+
+// When built with size-16mb, allocate an extra 8 MB so that the total
+// exceeds 8 MB. If this binary is flashed to a Teensy with only 8 MB
+// of PSRAM, initialize_psram will return SectionOverflow and panic.
+#[cfg(feature = "size-16mb")]
+psram_bss! {
+    static _OVERFLOW_GUARD: [u8; 8 * 1024 * 1024];
 }
 
 const fn make_pattern() -> [u8; 256] {
@@ -51,15 +58,14 @@ fn main() -> ! {
     let mut delay = Blocking::<_, { board::PERCLK_FREQUENCY }>::from_pit(pit.0);
 
     // Initialize PSRAM: copies .psram.data from flash, zero-fills .psram.bss
-    let token = match initialize_psram(flexspi2, Default::default()) {
-        Ok(token) => token,
-        Err(_) => {
-            led.clear();
-            loop {
-                cortex_m::asm::wfi();
-            }
-        }
-    };
+    let token = initialize_psram(flexspi2, Default::default())
+        .expect("PSRAM init failed");
+
+    // When built with size-16mb, claim the overflow guard so the linker
+    // retains it. This ensures the .psram.bss section exceeds 8 MB,
+    // triggering SectionOverflow on hardware with only 8 MB.
+    #[cfg(feature = "size-16mb")]
+    let _ = _OVERFLOW_GUARD.take(token).unwrap();
 
     // --- Test psram_bss! with .take() (exclusive mutable access) ---
 

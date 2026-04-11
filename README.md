@@ -1,10 +1,14 @@
 # teensy4-psram
 
-Safe, zero-initialized PSRAM statics for the Teensy 4.1.
+Safe PSRAM statics for the Teensy 4.1.
 
-Declares large mutable buffers (audio, DMA, frame buffers) in PSRAM with
-no flash overhead. The `.psram.bss` linker section has its VMA in PSRAM and
-no LMA — zero flash cost regardless of buffer size.
+Two macros declare PSRAM-backed statics with different cost profiles:
+
+- **`psram_bss!`** — zero-initialized, no flash cost (`NOLOAD` section).
+- **`psram_data!`** — initialized from a const expression, stored in flash.
+
+Both produce a `PsramCell<T>` with two access modes: `.take(token)` for
+exclusive `&'static mut T`, and `.get(token)` for shared `&'static T`.
 
 ## Hardware
 
@@ -43,27 +47,35 @@ copy into your project.
 
 ### Declaring statics
 
-Use `psram_bss!` to declare zero-initialized statics in PSRAM. The syntax
-is `static NAME: TYPE;` with no initializer — there is no flash image to
-copy.
+Use `psram_bss!` for zero-initialized buffers (no flash cost) and
+`psram_data!` for statics with meaningful initial contents (flash cost
+proportional to `size_of::<T>()`).
 
 ```rust
-use teensy4_psram::psram_bss;
+use teensy4_psram::{psram_bss, psram_data};
 
 psram_bss! {
     static AUDIO_BUF: [u8; 65536];
     pub static DMA_BUF: [u32; 4096];
+}
+
+psram_data! {
+    static LUT: [u16; 256] = make_lookup_table();
 }
 ```
 
 `pub` and `pub(crate)` visibility are supported. `static mut` is not
 accepted; mutability is handled by `.take()`.
 
+`psram_bss!` requires `T: Zeroable` (enforced at compile time). Primitive
+types, arrays, and `MaybeUninit<T>` implement `Zeroable`. For custom
+`#[repr(C)]` structs: `unsafe impl Zeroable for MyType {}`.
+
 ### Initializing
 
 Call `initialize_psram` once at startup, before any PSRAM statics are
 accessed. It configures the FlexSPI2 peripheral, detects the PSRAM chip,
-and zero-fills the `.psram.bss` section.
+copies `.psram.data` from flash, and zero-fills `.psram.bss`.
 
 ```rust
 use teensy4_psram::initialize_psram;
@@ -73,24 +85,31 @@ let token = initialize_psram(flexspi2, Default::default())
 ```
 
 `initialize_psram` takes ownership of `FLEXSPI2` (preventing double-init).
-The FlexSPI2 pad configuration (GPIO_EMC_22–29) is handled internally — those
+The FlexSPI2 pad configuration (GPIO_EMC_22-29) is handled internally — those
 pads are dedicated to the on-board PSRAM chip and are not user-accessible pins.
+
+The returned `PsramToken` carries the detected capacity (`.size_mb()`).
 
 ### Accessing statics
 
-Call `.take(token)` to get a one-shot `&'static mut T`. The first call
-returns `Some`; all subsequent calls return `None`.
+Two access modes are available, mutually exclusive per cell:
 
 ```rust
+// Exclusive mutable access (one-shot):
 let buf: &'static mut [u8; 65536] = AUDIO_BUF.take(token).unwrap();
+
+// Shared immutable access (idempotent):
+let lut: &'static [u16; 256] = LUT.get(token).unwrap();
 ```
 
-The `PsramToken` argument proves initialization has completed and the
-region has been zeroed. From here the reference is yours to use however
-you like:
+Once `.take()` has been called on a cell, `.get()` returns `None` (and
+vice versa). This mirrors Rust's aliasing rules.
+
+The `PsramToken` argument proves initialization has completed. From
+there the reference is yours:
 
 ```rust
-// Exclusive mutable access (most common):
+// Mutate:
 buf[0] = 0xFF;
 
 // Downgrade to shared:
@@ -100,21 +119,12 @@ let shared: &'static [u8] = buf;
 let ptr = buf.as_mut_ptr();
 ```
 
-### Zero-safety
-
-`.take()` returns a reference constructed from zeroed memory. The caller
-is responsible for ensuring `T` is valid when all bytes are `0x00`. This
-holds for all primitive integer types, arrays of such types, and
-`#[repr(C)]` structs whose fields are all zero-valid. Types like
-`NonZeroU32`, `&T`, or `bool` (values other than 0/1) are **not**
-zero-valid and must not be used.
-
 ## DMA and cache
 
-PSRAM is accessible via the AHB bus and is not in a cache-coherent region.
-If you use a buffer for DMA transfers, you are responsible for cache
-maintenance (clean before write DMA, invalidate before read DMA). This
-crate provides no helpers for that; use your HAL's DMA APIs.
+PSRAM is accessible via the AHB bus. If `PsramConfig::ahb_cacheable` is
+enabled, you are responsible for cache maintenance (flush before write
+DMA, invalidate before read DMA). This crate provides no helpers for
+that; use your HAL's DMA APIs.
 
 ## License
 
