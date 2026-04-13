@@ -43,8 +43,11 @@
 //!     static TABLE: [u16; 4] = [10, 20, 30, 40];
 //! }
 //!
-//! # fn example(flexspi2: imxrt_ral::flexspi::FLEXSPI2) {
-//! let token = initialize_psram(flexspi2, Default::default())
+//! # fn example(
+//! #     flexspi2: imxrt_ral::flexspi::FLEXSPI2,
+//! #     pins: teensy4_psram::PsramPins,
+//! # ) {
+//! let token = initialize_psram(flexspi2, pins, Default::default())
 //!     .expect("PSRAM not detected");
 //!
 //! let buf: &'static mut [u8; 1024] = BUFFER.take(token).unwrap();
@@ -81,6 +84,9 @@
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU8, Ordering};
 use imxrt_ral as ral;
+use teensy4_pins::imxrt_iomuxc;
+use teensy4_pins::t41;
+use teensy4_pins::{configure, Config, DriveStrength, Hysteresis, PullKeeper, SlewRate, Speed};
 
 #[cfg(not(any(feature = "size-8mb", feature = "size-16mb")))]
 compile_error!(
@@ -185,6 +191,50 @@ pub struct PsramConfig {
     /// Mark PSRAM AHB reads as cacheable, enabling the Cortex-M7
     /// D-cache and hardware prefetcher for the PSRAM region.
     pub ahb_cacheable: bool,
+}
+
+// ---------------------------------------------------------------------------
+//  PsramPins
+// ---------------------------------------------------------------------------
+
+/// The Teensy 4.1 pins that drive the on-board PSRAM chip.
+///
+/// These are the seven numbered Teensy 4.1 pins that are physically wired
+/// to the FlexSPI2 port A interface shared with the on-board PSRAM:
+///
+/// | Field   | Teensy pin | Pad     | FlexSPI2 signal   |
+/// | ------- | ---------- | ------- | ----------------- |
+/// | `p48`   | 48         | EMC_24  | `A_SS0_B`         |
+/// | `p49`   | 49         | EMC_27  | `A_DATA1`         |
+/// | `p50`   | 50         | EMC_28  | `A_DATA2`         |
+/// | `p51`   | 51         | EMC_22  | `A_SS1_B`         |
+/// | `p52`   | 52         | EMC_26  | `A_DATA0`         |
+/// | `p53`   | 53         | EMC_25  | `A_SCLK`          |
+/// | `p54`   | 54         | EMC_29  | `A_DATA3`         |
+///
+/// Pass this struct to [`initialize_psram`], which consumes it and
+/// configures all seven pads for FlexSPI2 operation. After init the
+/// pins are dropped, preventing them from being used for anything else.
+///
+/// Note that the DQS line is `GPIO_EMC_23`, which has no corresponding
+/// numbered Teensy pin because it is not brought out to any header or
+/// pad on the Teensy 4.1. [`initialize_psram`] configures `GPIO_EMC_23`
+/// internally; callers don't need to supply it.
+pub struct PsramPins {
+    /// Teensy pin 48 — `GPIO_EMC_24`, driven as `FlexSPI2_A_SS0_B`.
+    pub p48: t41::P48,
+    /// Teensy pin 49 — `GPIO_EMC_27`, driven as `FlexSPI2_A_DATA1`.
+    pub p49: t41::P49,
+    /// Teensy pin 50 — `GPIO_EMC_28`, driven as `FlexSPI2_A_DATA2`.
+    pub p50: t41::P50,
+    /// Teensy pin 51 — `GPIO_EMC_22`, driven as `FlexSPI2_A_SS1_B`.
+    pub p51: t41::P51,
+    /// Teensy pin 52 — `GPIO_EMC_26`, driven as `FlexSPI2_A_DATA0`.
+    pub p52: t41::P52,
+    /// Teensy pin 53 — `GPIO_EMC_25`, driven as `FlexSPI2_A_SCLK`.
+    pub p53: t41::P53,
+    /// Teensy pin 54 — `GPIO_EMC_29`, driven as `FlexSPI2_A_DATA3`.
+    pub p54: t41::P54,
 }
 
 // ---------------------------------------------------------------------------
@@ -391,8 +441,11 @@ impl<T> PsramCell<T> {
 ///     pub static SHARED_BUF: [u8; 1024];
 /// }
 ///
-/// # fn example(flexspi2: imxrt_ral::flexspi::FLEXSPI2) {
-/// let token = initialize_psram(flexspi2, Default::default()).unwrap();
+/// # fn example(
+/// #     flexspi2: imxrt_ral::flexspi::FLEXSPI2,
+/// #     pins: teensy4_psram::PsramPins,
+/// # ) {
+/// let token = initialize_psram(flexspi2, pins, Default::default()).unwrap();
 ///
 /// let audio: &'static mut [i16; 4096] = AUDIO_BUF.take(token).unwrap();
 /// let shared: &'static [u8; 1024] = SHARED_BUF.get(token).unwrap();
@@ -505,8 +558,11 @@ macro_rules! psram_bss {
 ///     static SQUARES: [u16; 256] = make_table();
 /// }
 ///
-/// # fn example(flexspi2: imxrt_ral::flexspi::FLEXSPI2) {
-/// let token = initialize_psram(flexspi2, Default::default()).unwrap();
+/// # fn example(
+/// #     flexspi2: imxrt_ral::flexspi::FLEXSPI2,
+/// #     pins: teensy4_psram::PsramPins,
+/// # ) {
+/// let token = initialize_psram(flexspi2, pins, Default::default()).unwrap();
 /// let table: &'static [u16; 256] = SQUARES.get(token).unwrap();
 /// assert_eq!(table[10], 100);
 /// # }
@@ -553,6 +609,10 @@ macro_rules! psram_data {
 /// [`psram_data!`].
 ///
 /// Consumes `flexspi2` to prevent further direct access to the peripheral.
+/// Consumes `pins` and drops them after pad configuration — the seven
+/// FlexSPI2 PSRAM pads are no longer available for other uses. The DQS pad
+/// (`GPIO_EMC_23`) is not a numbered Teensy pin and is configured
+/// internally; it is not part of [`PsramPins`].
 ///
 /// # Errors
 ///
@@ -569,15 +629,10 @@ macro_rules! psram_data {
 /// `board::prepare_clocks_and_power` (called inside `board::t41`).
 pub fn initialize_psram(
     flexspi2: ral::flexspi::FLEXSPI2,
+    mut pins: PsramPins,
     config: PsramConfig,
 ) -> Result<PsramToken, PsramError> {
-    // SAFETY: the FlexSPI2 PSRAM pads (GPIO_EMC_22..29) are dedicated
-    // hardware on the Teensy 4.1 — soldered to the on-board PSRAM chip and
-    // never vended as typed pins by teensy4-bsp. Fabricating a raw IOMUXC
-    // instance here is therefore disjoint from the typed pin system.
-    let mut iomuxc = unsafe { ral::iomuxc::IOMUXC::instance() };
-
-    let size_mb = init_psram_hw(&flexspi2, &mut iomuxc);
+    let size_mb = init_psram_hw(&flexspi2, &mut pins);
     if size_mb == 0 {
         return Err(PsramError::NotDetected);
     }
@@ -738,52 +793,99 @@ fn flexspi2_psram_size(
 /// Returns 0 if no PSRAM chip is detected on the first slot.
 fn init_psram_hw(
     flexspi2: &ral::flexspi::Instance<2>,
-    iomuxc: &mut ral::iomuxc::IOMUXC,
+    pins: &mut PsramPins,
 ) -> u8 {
     // ---- Pad configuration ----
-    // 8 pads on GPIO_EMC_22..29, all ALT8 for FlexSPI2 port A.
-    // All high-speed: HYS=1, DSE=7(R0/7), SPEED=3(200MHz), SRE=1(fast).
-    // Pull-up varies per pin function.
+    //
+    // All 8 FlexSPI2 port A pads (GPIO_EMC_22..29) are muxed to ALT8
+    // with SION, and configured for high speed: HYS=1, DSE=R0/7 (max
+    // drive), SPEED=Max (200 MHz), SRE=Fast. Pull strength varies by
+    // signal role, matching NXP's APS6404L application notes.
 
-    // EMC_22 (FlexSPI2_A_SS1_B): 100K pull-up
-    ral::write_reg!(ral::iomuxc, iomuxc, SW_PAD_CTL_PAD_GPIO_EMC_22,
-        HYS: 1, PUS: 2, PUE: 1, PKE: 1, DSE: 7, SPEED: 3, SRE: 1);
-    // EMC_23 (FlexSPI2_A_DQS): keeper only
-    ral::write_reg!(ral::iomuxc, iomuxc, SW_PAD_CTL_PAD_GPIO_EMC_23,
-        HYS: 1, PKE: 1, DSE: 7, SPEED: 3, SRE: 1);
-    // EMC_24 (FlexSPI2_A_SS0_B): 100K pull-up
-    ral::write_reg!(ral::iomuxc, iomuxc, SW_PAD_CTL_PAD_GPIO_EMC_24,
-        HYS: 1, PUS: 2, PUE: 1, PKE: 1, DSE: 7, SPEED: 3, SRE: 1);
-    // EMC_25 (FlexSPI2_A_SCLK): no pull
-    ral::write_reg!(ral::iomuxc, iomuxc, SW_PAD_CTL_PAD_GPIO_EMC_25,
-        HYS: 1, DSE: 7, SPEED: 3, SRE: 1);
-    // EMC_26..29 (FlexSPI2_A_DATA0..3): 47K pull-up
-    ral::write_reg!(ral::iomuxc, iomuxc, SW_PAD_CTL_PAD_GPIO_EMC_26,
-        HYS: 1, PUS: 1, PUE: 1, PKE: 1, DSE: 7, SPEED: 3, SRE: 1);
-    ral::write_reg!(ral::iomuxc, iomuxc, SW_PAD_CTL_PAD_GPIO_EMC_27,
-        HYS: 1, PUS: 1, PUE: 1, PKE: 1, DSE: 7, SPEED: 3, SRE: 1);
-    ral::write_reg!(ral::iomuxc, iomuxc, SW_PAD_CTL_PAD_GPIO_EMC_28,
-        HYS: 1, PUS: 1, PUE: 1, PKE: 1, DSE: 7, SPEED: 3, SRE: 1);
-    ral::write_reg!(ral::iomuxc, iomuxc, SW_PAD_CTL_PAD_GPIO_EMC_29,
-        HYS: 1, PUS: 1, PUE: 1, PKE: 1, DSE: 7, SPEED: 3, SRE: 1);
+    // CS and chip-select lines: 100K pull-up.
+    const CS_CONFIG: Config = Config::zero()
+        .set_hysteresis(Hysteresis::Enabled)
+        .set_pull_keeper(Some(PullKeeper::Pullup100k))
+        .set_speed(Speed::Max)
+        .set_drive_strength(DriveStrength::R0_7)
+        .set_slew_rate(SlewRate::Fast);
+    // Data lines (DATA0..3): 47K pull-up.
+    const DATA_CONFIG: Config = Config::zero()
+        .set_hysteresis(Hysteresis::Enabled)
+        .set_pull_keeper(Some(PullKeeper::Pullup47k))
+        .set_speed(Speed::Max)
+        .set_drive_strength(DriveStrength::R0_7)
+        .set_slew_rate(SlewRate::Fast);
+    // SCLK: no pull, no keeper.
+    const SCLK_CONFIG: Config = Config::zero()
+        .set_hysteresis(Hysteresis::Enabled)
+        .set_pull_keeper(None)
+        .set_speed(Speed::Max)
+        .set_drive_strength(DriveStrength::R0_7)
+        .set_slew_rate(SlewRate::Fast);
 
-    // Mux: ALT8 + SION for all FlexSPI2 pads
-    ral::write_reg!(ral::iomuxc, iomuxc, SW_MUX_CTL_PAD_GPIO_EMC_22, MUX_MODE: 8, SION: 1);
-    ral::write_reg!(ral::iomuxc, iomuxc, SW_MUX_CTL_PAD_GPIO_EMC_23, MUX_MODE: 8, SION: 1);
-    ral::write_reg!(ral::iomuxc, iomuxc, SW_MUX_CTL_PAD_GPIO_EMC_24, MUX_MODE: 8, SION: 1);
-    ral::write_reg!(ral::iomuxc, iomuxc, SW_MUX_CTL_PAD_GPIO_EMC_25, MUX_MODE: 8, SION: 1);
-    ral::write_reg!(ral::iomuxc, iomuxc, SW_MUX_CTL_PAD_GPIO_EMC_26, MUX_MODE: 8, SION: 1);
-    ral::write_reg!(ral::iomuxc, iomuxc, SW_MUX_CTL_PAD_GPIO_EMC_27, MUX_MODE: 8, SION: 1);
-    ral::write_reg!(ral::iomuxc, iomuxc, SW_MUX_CTL_PAD_GPIO_EMC_28, MUX_MODE: 8, SION: 1);
-    ral::write_reg!(ral::iomuxc, iomuxc, SW_MUX_CTL_PAD_GPIO_EMC_29, MUX_MODE: 8, SION: 1);
+    // Program SW_PAD_CTL, then mux ALT8 + SION on each owned pad.
+    configure(&mut pins.p51, CS_CONFIG);     // EMC_22: A_SS1_B
+    configure(&mut pins.p48, CS_CONFIG);     // EMC_24: A_SS0_B
+    configure(&mut pins.p53, SCLK_CONFIG);   // EMC_25: A_SCLK
+    configure(&mut pins.p52, DATA_CONFIG);   // EMC_26: A_DATA0
+    configure(&mut pins.p49, DATA_CONFIG);   // EMC_27: A_DATA1
+    configure(&mut pins.p50, DATA_CONFIG);   // EMC_28: A_DATA2
+    configure(&mut pins.p54, DATA_CONFIG);   // EMC_29: A_DATA3
 
-    // Input daisy chains: select GPIO_EMC path
-    ral::write_reg!(ral::iomuxc, iomuxc, FLEXSPI2_IPP_IND_DQS_FA_SELECT_INPUT, DAISY: 1);
-    ral::write_reg!(ral::iomuxc, iomuxc, FLEXSPI2_IPP_IND_IO_FA_BIT0_SELECT_INPUT, DAISY: 1);
-    ral::write_reg!(ral::iomuxc, iomuxc, FLEXSPI2_IPP_IND_IO_FA_BIT1_SELECT_INPUT, DAISY: 1);
-    ral::write_reg!(ral::iomuxc, iomuxc, FLEXSPI2_IPP_IND_IO_FA_BIT2_SELECT_INPUT, DAISY: 1);
-    ral::write_reg!(ral::iomuxc, iomuxc, FLEXSPI2_IPP_IND_IO_FA_BIT3_SELECT_INPUT, DAISY: 1);
-    ral::write_reg!(ral::iomuxc, iomuxc, FLEXSPI2_IPP_IND_SCK_FA_SELECT_INPUT, DAISY: 1);
+    imxrt_iomuxc::alternate(&mut pins.p51, 8);
+    imxrt_iomuxc::alternate(&mut pins.p48, 8);
+    imxrt_iomuxc::alternate(&mut pins.p53, 8);
+    imxrt_iomuxc::alternate(&mut pins.p52, 8);
+    imxrt_iomuxc::alternate(&mut pins.p49, 8);
+    imxrt_iomuxc::alternate(&mut pins.p50, 8);
+    imxrt_iomuxc::alternate(&mut pins.p54, 8);
+    imxrt_iomuxc::set_sion(&mut pins.p51);
+    imxrt_iomuxc::set_sion(&mut pins.p48);
+    imxrt_iomuxc::set_sion(&mut pins.p53);
+    imxrt_iomuxc::set_sion(&mut pins.p52);
+    imxrt_iomuxc::set_sion(&mut pins.p49);
+    imxrt_iomuxc::set_sion(&mut pins.p50);
+    imxrt_iomuxc::set_sion(&mut pins.p54);
+
+    // EMC_23 (DQS) and the six FlexSPI2 input-select (daisy-chain)
+    // registers have no typed-pad representation:
+    //
+    // - GPIO_EMC_23 is physically wired on the Teensy 4.1 to the on-board
+    //   PSRAM DQS line. It is not brought out to any header, castellation,
+    //   or bottom pad, and `teensy4-pins` does not vend it as a numbered
+    //   Teensy pin. No safe Rust code elsewhere in the system can hold a
+    //   handle to this pad, so fabricating a bare IOMUXC instance to
+    //   configure it cannot alias any other owner.
+    //
+    // - `FLEXSPI2_IPP_IND_*_SELECT_INPUT` are peripheral input-select
+    //   registers, not pad registers. They select which pad drives each
+    //   FlexSPI2 input and are logically owned by ownership of the
+    //   `FLEXSPI2` peripheral instance (which we hold).
+    //
+    // We therefore fabricate a bare IOMUXC instance, write only those
+    // seven registers, and drop it immediately.
+    //
+    // SAFETY: see argument above. The writes target exactly:
+    //   SW_PAD_CTL_PAD_GPIO_EMC_23, SW_MUX_CTL_PAD_GPIO_EMC_23,
+    //   FLEXSPI2_IPP_IND_{DQS_FA, IO_FA_BIT0..3, SCK_FA}_SELECT_INPUT.
+    // None of these are reachable through any typed-pad or typed-peripheral
+    // handle vended by teensy4-bsp, imxrt-hal, or teensy4-pins.
+    unsafe {
+        let iomuxc = ral::iomuxc::IOMUXC::instance();
+        // EMC_23 (FlexSPI2_A_DQS): keeper only.
+        ral::write_reg!(ral::iomuxc, iomuxc, SW_PAD_CTL_PAD_GPIO_EMC_23,
+            HYS: 1, PKE: 1, DSE: 7, SPEED: 3, SRE: 1);
+        ral::write_reg!(ral::iomuxc, iomuxc, SW_MUX_CTL_PAD_GPIO_EMC_23,
+            MUX_MODE: 8, SION: 1);
+        // Daisy chains: route the FlexSPI2 port A inputs from the GPIO_EMC pads.
+        ral::write_reg!(ral::iomuxc, iomuxc, FLEXSPI2_IPP_IND_DQS_FA_SELECT_INPUT, DAISY: 1);
+        ral::write_reg!(ral::iomuxc, iomuxc, FLEXSPI2_IPP_IND_IO_FA_BIT0_SELECT_INPUT, DAISY: 1);
+        ral::write_reg!(ral::iomuxc, iomuxc, FLEXSPI2_IPP_IND_IO_FA_BIT1_SELECT_INPUT, DAISY: 1);
+        ral::write_reg!(ral::iomuxc, iomuxc, FLEXSPI2_IPP_IND_IO_FA_BIT2_SELECT_INPUT, DAISY: 1);
+        ral::write_reg!(ral::iomuxc, iomuxc, FLEXSPI2_IPP_IND_IO_FA_BIT3_SELECT_INPUT, DAISY: 1);
+        ral::write_reg!(ral::iomuxc, iomuxc, FLEXSPI2_IPP_IND_SCK_FA_SELECT_INPUT, DAISY: 1);
+    }
 
     // ---- FlexSPI2 peripheral configuration ----
 

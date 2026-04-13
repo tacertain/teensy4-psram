@@ -12,6 +12,9 @@ keywords = ["arm", "cortex-m", "teensy4", "psram"]
 version = "0.5"
 features = ["imxrt1062"]
 
+[dependencies.teensy4-pins]
+version = "0.3"
+
 [dev-dependencies.teensy4-bsp]
 version = "0.5"
 features = ["rt"]
@@ -42,6 +45,7 @@ opt-level = 0
 [profile.release]
 debug = 2
 
+# teensy4-bsp on crates.io (0.5.2) does not yet expose the FLEXSPI2
+# instance in board::Resources. Patch to the branch that does.
 [patch.crates-io.teensy4-bsp]
-git = "https://github.com/tacertain/teensy4-rs"
-branch = "PSRAM-split"
+git = "https://github.com/mciantyre/teensy4-rs"

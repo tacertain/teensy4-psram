@@ -12,7 +12,7 @@
 
 use teensy4_bsp as bsp;
 use teensy4_panic as _;
-use teensy4_psram::{initialize_psram, psram_bss, psram_data};
+use teensy4_psram::{initialize_psram, psram_bss, psram_data, PsramPins};
 
 use bsp::{board, hal::timer::Blocking};
 
@@ -57,8 +57,18 @@ fn main() -> ! {
     let led = board::led(&mut gpio2, pins.p13);
     let mut delay = Blocking::<_, { board::PERCLK_FREQUENCY }>::from_pit(pit.0);
 
+    let psram_pins = PsramPins {
+        p48: pins.p48,
+        p49: pins.p49,
+        p50: pins.p50,
+        p51: pins.p51,
+        p52: pins.p52,
+        p53: pins.p53,
+        p54: pins.p54,
+    };
+
     // Initialize PSRAM: copies .psram.data from flash, zero-fills .psram.bss
-    let token = initialize_psram(flexspi2, Default::default())
+    let token = initialize_psram(flexspi2, psram_pins, Default::default())
         .expect("PSRAM init failed");
 
     // When built with size-16mb, claim the overflow guard so the linker
