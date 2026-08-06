@@ -3,18 +3,40 @@ name = "teensy4-psram"
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Safe zero-initialized PSRAM statics for the Teensy 4.1"
+description = "Safe PSRAM statics for the Teensy 4.1"
 repository = "https://github.com/tacertain/teensy4-psram"
 categories = ["embedded", "hardware-support", "no-std"]
 keywords = ["arm", "cortex-m", "teensy4", "psram"]
 
 [dependencies.imxrt-ral]
-version = "0.6"
+version = "0.5"
 features = ["imxrt1062"]
+
+[dependencies.teensy4-pins]
+version = "0.3"
+
+[dev-dependencies.teensy4-bsp]
+version = "0.5"
+features = ["rt"]
+
+[dev-dependencies.teensy4-panic]
+version = "0.2"
+
+[dev-dependencies.cortex-m]
+version = "0.7"
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+trybuild = "1"
 
 [features]
 size-8mb = []
 size-16mb = []
+
+[[example]]
+name = "blocking_psram"
+
+[[example]]
+name = "detect_psram"
 
 # Don't optimize build dependencies.
 [profile.release.build-override]
@@ -22,3 +44,8 @@ opt-level = 0
 
 [profile.release]
 debug = 2
+
+# teensy4-bsp on crates.io (0.5.2) does not yet expose the FLEXSPI2
+# instance in board::Resources. Patch to the branch that does.
+[patch.crates-io.teensy4-bsp]
+git = "https://github.com/mciantyre/teensy4-rs"
